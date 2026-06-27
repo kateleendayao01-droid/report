@@ -1,0 +1,126 @@
+import os
+import logging
+from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler, 
+                          ConversationHandler, ContextTypes, filters)
+
+# Configuration
+TOKEN = os.environ.get('TELEGRAM_REPORT_BOT_TOKEN')
+ADMIN_CHAT_ID = int(os.environ.get('ADMIN_CHAT_ID'))
+
+# States
+CHOOSING_CATEGORY, WAITING_VOUCH, WAITING_PROBLEM, WAITING_PROOF, WAITING_GMAIL, WAITING_REASON = range(6)
+
+logging.basicConfig(level=logging.INFO)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_1 = ("<u><b>reminders before sending your report !</b></u>\n"
+             "⚪ false report = warning\n"
+             "⚪ one report = one form basis\n"
+             "⚪ 0-3 days general fixing, 5 days for mass wipe\n"
+             "⚪ always double check before sending\n"
+             "⚪ 1-5 days remaining is a complete subscription")
+    
+    msg_2 = ("<u><b>voided warranty !</b></u>\n"
+             "⚪ no proof of vouch\n"
+             "⚪ did not follow given rules")
+    
+    markup = ReplyKeyboardMarkup([["🦊 Admin"], ["🥢 Canva"], ["🀄️ Others"]], resize_keyboard=True)
+    await update.message.reply_text(msg_1, parse_mode="HTML")
+    await update.message.reply_text(msg_2, parse_mode="HTML", reply_markup=markup)
+    return CHOOSING_CATEGORY
+
+async def category_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    choice = update.message.text
+    context.user_data['category'] = choice
+    
+    if choice == "🥢 Canva":
+        await update.message.reply_text("Please upload a screenshot of your vouch.", reply_markup=ReplyKeyboardRemove())
+        return WAITING_VOUCH
+    else:
+        await update.message.reply_text("What is your problem? Please type a brief description.", reply_markup=ReplyKeyboardRemove())
+        return WAITING_PROBLEM
+
+async def vouch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['vouch'] = update.message.photo[-1].file_id
+    await update.message.reply_text("What is your problem? Please type a brief description.")
+    return WAITING_PROBLEM
+
+async def problem_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['problem'] = update.message.text
+    await update.message.reply_text("Please send proof of the problem (Upload an image/screenshot).")
+    return WAITING_PROOF
+
+async def proof_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['proof'] = update.message.photo[-1].file_id
+    await update.message.reply_text("Please type your Gmail address.")
+    return WAITING_GMAIL
+
+async def gmail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['gmail'] = update.message.text
+    user = update.effective_user
+    
+    # Header logic
+    headers = {"🦊 Admin": "🦊 Admin Form", "🥢 Canva": "🥢 Canva Subscription Form", "🀄️ Others": "🀄️ Others Form"}
+    header = headers.get(context.user_data['category'], "Report Form")
+    
+    report_text = (f"<b>{header}</b>\n\nName: {user.full_name}\n"
+                   f"User: @{user.username or 'N/A'}\nID: <code>{user.id}</code>\n"
+                   f"Problem: {context.user_data['problem']}\nGmail: {context.user_data['gmail']}")
+    
+    # Send to Admin
+    kb = [[InlineKeyboardButton("✅ Complete", callback_data=f"complete_{user.id}"),
+           InlineKeyboardButton("❌ Unable to Complete", callback_data=f"unable_{user.id}")]]
+    
+    msg = await context.bot.send_message(ADMIN_CHAT_ID, report_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    if 'vouch' in context.user_data: await context.bot.send_photo(ADMIN_CHAT_ID, context.user_data['vouch'])
+    await context.bot.send_photo(ADMIN_CHAT_ID, context.user_data['proof'])
+    
+    context.bot_data[f"admin_msg_{user.id}"] = msg.message_id
+    await update.message.reply_text("Thank you! Your report has been submitted.")
+    return ConversationHandler.END
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    action, user_id = query.data.split('_')
+    admin_msg_id = context.bot_data.get(f"admin_msg_{user_id}")
+    
+    if action == "complete":
+        await context.bot.edit_message_text("Status: ✅ Complete", ADMIN_CHAT_ID, admin_msg_id)
+        await context.bot.send_message(user_id, "✨ Your report has been marked as completed/fixed!")
+    elif action == "unable":
+        context.user_data['awaiting_reason_for'] = user_id
+        await query.message.reply_text("Please reply to this message with the reason for rejection.")
+        return WAITING_REASON
+    await query.answer()
+
+async def reason_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    reason = update.message.text
+    user_id = context.user_data.pop('awaiting_reason_for', None)
+    admin_msg_id = context.bot_data.get(f"admin_msg_{user_id}")
+    
+    await context.bot.edit_message_text(f"Status: ❌ Unable to Complete\nReason: {reason}", ADMIN_CHAT_ID, admin_msg_id)
+    await context.bot.send_message(user_id, f"⚠️ Update on your report: The shop owner marked it as unable to complete. Reason: {reason}")
+    await update.message.reply_text("Reason sent to buyer.")
+    return ConversationHandler.END
+
+def main():
+    app = Application.builder().token(TOKEN).build()
+    conv = ConversationHandler(
+        entry_points=[CommandHandler("start", start)],
+        states={
+            CHOOSING_CATEGORY: [MessageHandler(filters.TEXT & ~filters.COMMAND, category_handler)],
+            WAITING_VOUCH: [MessageHandler(filters.PHOTO, vouch_handler)],
+            WAITING_PROBLEM: [MessageHandler(filters.TEXT & ~filters.COMMAND, problem_handler)],
+            WAITING_PROOF: [MessageHandler(filters.PHOTO, proof_handler)],
+            WAITING_GMAIL: [MessageHandler(filters.TEXT, gmail_handler)],
+            WAITING_REASON: [MessageHandler(filters.TEXT, reason_handler)]
+        },
+        fallbacks=[CommandHandler("start", start)]
+    )
+    app.add_handler(conv)
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main() 
